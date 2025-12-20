@@ -1,0 +1,52 @@
+# ------------------------------------------
+# AIRLINE DELAYS PIPELINE (Bronze → Silver → Gold)
+# ------------------------------------------
+
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, avg, count, when, round
+
+spark = SparkSession.builder.appName("AirlineMedallionPipeline").getOrCreate()
+
+# BRONZE: Load raw CSVs
+bronze_flights = spark.read.csv("/FileStore/airline/raw/flights.csv", header=True, inferSchema=True)
+bronze_airlines = spark.read.csv("/FileStore/airline/raw/airlines.csv", header=True, inferSchema=True)
+bronze_airports = spark.read.csv("/FileStore/airline/raw/airports.csv", header=True, inferSchema=True)
+
+# Save Bronze as Delta (optional, for versioning)
+bronze_flights.write.format("delta").mode("overwrite").save("/FileStore/airline/bronze/flights")
+bronze_airlines.write.format("delta").mode("overwrite").save("/FileStore/airline/bronze/airlines")
+bronze_airports.write.format("delta").mode("overwrite").save("/FileStore/airline/bronze/airports")
+
+# -------------------------------------------------
+# SILVER: Clean + Join + Transform
+# -------------------------------------------------
+flights_cleaned = bronze_flights \
+    .filter((col("ARR_DELAY").isNotNull()) & (col("DEP_DELAY").isNotNull())) \
+    .withColumnRenamed("ORIGIN_AIRPORT", "origin") \
+    .withColumnRenamed("DESTINATION_AIRPORT", "destination")
+
+# Join with airlines and airports data
+silver_joined = flights_cleaned \
+    .join(bronze_airlines, flights_cleaned.AIRLINE == bronze_airlines.IATA_CODE, "left") \
+    .join(bronze_airports.withColumnRenamed("IATA_CODE", "origin"), "origin", "left") \
+    .withColumnRenamed("CITY", "origin_city") \
+    .withColumnRenamed("STATE", "origin_state")
+
+# Save Silver Layer
+silver_joined.write.format("delta").mode("overwrite").save("/FileStore/airline/silver/flights_enriched")
+
+# -------------------------------------------------
+# GOLD: Aggregated Analytics (for Streamlit)
+# -------------------------------------------------
+gold_agg = silver_joined.groupBy("AIRLINE") \
+    .agg(
+        round(avg("ARR_DELAY"), 2).alias("avg_arr_delay"),
+        round(avg("DEP_DELAY"), 2).alias("avg_dep_delay"),
+        count("*").alias("total_flights"),
+        round((count(when(col("ARR_DELAY") > 15, True)) / count("*")) * 100, 2).alias("delay_pct")
+    ) \
+    .orderBy(col("delay_pct").desc())
+
+gold_agg.write.format("delta").mode("overwrite").save("/FileStore/airline/gold/airline_delay_summary")
+
+print("✅ Pipeline Completed — Bronze → Silver → Gold layers created successfully!")
